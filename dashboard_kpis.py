@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-AlerteProduit Dashboard — KPIs
-macOS 13 build v3: PDF export via Headless Chrome/Edge/Brave (no WeasyPrint, no wkhtmltopdf).
-- Aucun bandeau dans le dashboard.
-- Bouton Export via JS (window.open) : pas d'auto-export au reload.
-- PDF = 3 sections (générale, enseignes, rappels) avec logo & entête/pied imprimables (numéro de page).
-- Récupération "rappels du jour" robuste (timeouts + verify=False + multiples fallbacks).
-"""
+#
+# AlerteProduit Dashboard — KPIs
+# macOS 13 build v3: PDF export via Headless Chrome/Edge/Brave (no WeasyPrint, no wkhtmltopdf).
+# - Aucun bandeau dans le dashboard.
+# - Bouton Export via JS (window.open) : pas d'auto-export au reload.
+# - PDF = 3 sections (générale, enseignes, rappels) avec logo & entête/pied imprimables (numéro de page).
+# - Récupération "rappels du jour" robuste (timeouts + verify=False + multiples fallbacks).
+#
 from flask import Flask, render_template_string, request, url_for, redirect, Response
 from pathlib import Path
 from datetime import datetime, date
 from typing import Optional, List, Tuple
 import pandas as pd
-import os, io, sys, shutil, subprocess, tempfile
+import os, io, sys, shutil, subprocess, tempfile, re
 
 app = Flask(__name__)
 
@@ -138,6 +138,112 @@ def get_logs_dir():
             pass
     return here / "web_flask" / "logs"
 
+_LOG_DATE_CANDIDATES = [
+    "__date__",
+    "date",
+    "jour",
+    "day",
+    "timestamp",
+    "created_at",
+    "sent_at",
+    "clicked_at",
+    "ts",
+    "when",
+    "horodatage",
+    "dernier_fichier",
+    "dernier",
+    "last_file",
+    "last_dt",
+]
+
+def _extract_date_from_filename(path: Path):
+    name = path.name if isinstance(path, Path) else str(path or "")
+    match = re.search(r"(20\d{2})[-_\.]?(0[1-9]|1[0-2])[-_\.]?(0[1-9]|[12]\d|3[01])", name)
+    if not match:
+        return None
+    try:
+        year, month, day = match.group(1), match.group(2), match.group(3)
+        return date(int(year), int(month), int(day))
+    except Exception:
+        return None
+
+def _normalize_log_df(df: Optional[pd.DataFrame], path: Path) -> Optional[pd.DataFrame]:
+    if df is None or df.empty:
+        return df
+    df = df.copy()
+
+    # Normaliser les dates et alimenter __date__
+    date_series = None
+    for col in df.columns:
+        if str(col).strip().lower() in _LOG_DATE_CANDIDATES:
+            parsed = df[col].apply(_to_date)
+            if parsed.notna().any():
+                date_series = parsed
+                break
+    if date_series is not None:
+        df["__date__"] = date_series
+    if "__date__" not in df.columns or df["__date__"].isna().all():
+        fallback = _extract_date_from_filename(path)
+        if fallback:
+            df["__date__"] = pd.Series([fallback] * len(df))
+        else:
+            df["__date__"] = df["__date__"] if "__date__" in df.columns else pd.Series([None] * len(df))
+    if "__date__" in df.columns:
+        df["__date__"] = df["__date__"].apply(_to_date)
+
+    # Assurer la présence d'un identifiant rappel/fiche si possible
+    if "fiche_id" not in df.columns:
+        for alt in ("rappel_id", "id_rappel", "rappel", "rappelid", "fiche"):
+            if alt in df.columns:
+                df["fiche_id"] = df[alt]
+                break
+    if "url" in df.columns:
+        extracted = df["url"].astype(str).str.extract(r"/fiche-rappel/(\d+)")[0]
+        if "fiche_id" in df.columns:
+            df["fiche_id"] = df["fiche_id"].where(df["fiche_id"].notna(), extracted)
+        else:
+            df["fiche_id"] = extracted
+    if "fiche_id" in df.columns:
+        ser = df["fiche_id"].astype(str).str.strip()
+        ser = ser.where(~ser.str.lower().isin(["", "nan", "none"]), pd.NA)
+        digits = ser.str.extract(r"(\d+)")[0]
+        df["fiche_id"] = digits.where(digits.notna(), ser)
+
+    # Pour les alertes, normaliser l'identifiant client
+    path_name = path.name.lower() if isinstance(path, Path) else str(path).lower()
+    if any(key in path_name for key in ["alerte", "alertes", "alert"]):
+        client_col = next(
+            (
+                c
+                for c in df.columns
+                if str(c).strip().lower()
+                in [
+                    "client_id",
+                    "id_client",
+                    "idclient",
+                    "client",
+                    "consommateur",
+                    "telephone",
+                    "tel",
+                    "msisdn",
+                ]
+            ),
+            None,
+        )
+        if client_col:
+            df["__client_id__"] = df[client_col].astype(str).str.strip()
+
+    # Garantir la colonne enseigne et éviter les valeurs vides
+    if "enseigne" in df.columns:
+        ens = df["enseigne"].where(df["enseigne"].notna(), "Non renseignée")
+        ens = ens.astype(str).str.strip()
+        ens = ens.where(~ens.str.lower().isin(["", "nan", "none", "non renseigné", "non renseignee"]), "Non renseignée")
+        df["enseigne"] = ens
+    elif "fichiers_recus" in path_name or "enseigne" in path_name:
+        df["enseigne"] = "Non renseignée"
+
+    return df
+
 def _safe_read_csv(path):
     import pandas as pd
     try:
@@ -161,6 +267,7 @@ def _safe_read_csv(path):
             except Exception:
                 df = pd.read_csv(path, dtype=str, engine='python', on_bad_lines='skip')
         df.columns = [str(c).strip() for c in df.columns]
+        df = _normalize_log_df(df, Path(path))
         return df
     except Exception:
         return None
@@ -242,6 +349,75 @@ def _normalize_enseigne(s: str) -> str:
         if k in x_low:
             return v
     return x.title()
+
+_ENSEIGNE_TEMPLATE_DEFAULTS = [
+    "Non renseignée",
+    "Carrefour",
+    "Leclerc",
+    "Auchan",
+    "Système U",
+    "Intermarché",
+]
+
+def _enseignes_template(enseigne_values: Optional[List[str]] = None) -> pd.DataFrame:
+    base = {
+        _normalize_enseigne(val)
+        for val in (enseigne_values or [])
+        if isinstance(val, str) and val.strip()
+    }
+    if not base:
+        base = set(_ENSEIGNE_TEMPLATE_DEFAULTS)
+    data = [
+        {
+            "enseigne": name,
+            "nb_rappels": 0,
+            "nb_conso": 0,
+            "nb_sms": 0,
+            "nb_clics": 0,
+            "fichiers_recus": 0,
+            "nb_unsub": 0,
+            "dernier_fichier": "",
+        }
+        for name in sorted(base)
+    ]
+    return pd.DataFrame(data, columns=[
+        "enseigne",
+        "nb_rappels",
+        "nb_conso",
+        "nb_sms",
+        "nb_clics",
+        "fichiers_recus",
+        "nb_unsub",
+        "dernier_fichier",
+    ])
+
+def _rappels_template() -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "rappel_id": "",
+                "enseignes": "",
+                "nb_conso": 0,
+                "nb_sms": 0,
+                "nb_clics": 0,
+                "nb_unsub": 0,
+                "dernier": "",
+                "nb_enseignes": 0,
+                "categorie": "",
+            }
+        ],
+        columns=[
+            "rappel_id",
+            "enseignes",
+            "nb_conso",
+            "nb_sms",
+            "nb_clics",
+            "nb_unsub",
+            "dernier",
+            "nb_enseignes",
+            "categorie",
+        ],
+    )
 
 def _df_overview(start, end, order):
     import pandas as pd
@@ -337,7 +513,12 @@ def _df_enseignes(start="", end=""):
         df["enseigne"] = df["enseigne"].apply(_normalize_enseigne)
         for col in ["nb_rappels","nb_conso","nb_sms","nb_clics","fichiers_recus","nb_unsub"]:
             df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
-        return df
+        expected_cols = ["enseigne","nb_rappels","nb_conso","nb_sms","nb_clics","fichiers_recus","nb_unsub","dernier_fichier"]
+        for col in expected_cols:
+            if col not in df.columns:
+                df[col] = 0 if col != "enseigne" and col != "dernier_fichier" else ""
+        df = df[expected_cols]
+        return df if not df.empty else _enseignes_template()
     p_e = (get_logs_dir() / "kpis_enseignes.csv")
     df_e = _safe_read_csv(p_e) if p_e.exists() else None
     if df_e is None or df_e.empty:
@@ -356,7 +537,12 @@ def _df_enseignes(start="", end=""):
     df_e["enseigne"] = df_e["enseigne"].apply(_normalize_enseigne)
     for col in ["nb_rappels","nb_conso","nb_sms","nb_clics","fichiers_recus","nb_unsub"]:
         df_e[col] = pd.to_numeric(df_e[col], errors="coerce").fillna(0).astype(int)
-    return df_e
+    expected_cols = ["enseigne","nb_rappels","nb_conso","nb_sms","nb_clics","fichiers_recus","nb_unsub","dernier_fichier"]
+    for col in expected_cols:
+        if col not in df_e.columns:
+            df_e[col] = 0 if col not in ("enseigne","dernier_fichier") else ""
+    df_e = df_e[expected_cols]
+    return df_e if not df_e.empty else _enseignes_template()
 
 def _df_rappels(start, end, enseigne_sel, categorie_sel, sort_r):
     import pandas as pd
@@ -416,14 +602,17 @@ def _df_rappels(start, end, enseigne_sel, categorie_sel, sort_r):
             df_rapp = df_rapp.sort_values("last_dt", ascending=False, na_position="last")
         df_rapp["dernier"] = df_rapp["last_dt"].apply(lambda d: d.strftime("%d/%m/%Y") if d else "")
         categorie_opts = CATEGORIES_RAPPELCONSO
-        return df_rapp[["rappel_id","enseignes","nb_conso","nb_sms","nb_clics","nb_unsub","dernier","nb_enseignes","categorie"]].fillna(""), categorie_opts, (categorie_sel or "")
+        result = df_rapp[["rappel_id","enseignes","nb_conso","nb_sms","nb_clics","nb_unsub","dernier","nb_enseignes","categorie"]].fillna("")
+        if result.empty:
+            return _rappels_template(), categorie_opts, (categorie_sel or "")
+        return result, categorie_opts, (categorie_sel or "")
     # fallback CSV
     pr = (get_logs_dir() / "kpis_rappels.csv")
     if not pr.exists():
-        return pd.DataFrame(), CATEGORIES_RAPPELCONSO, ""
+        return _rappels_template(), CATEGORIES_RAPPELCONSO, ""
     df_r = _safe_read_csv(pr)
     if df_r is None or df_r.empty:
-        return pd.DataFrame(), CATEGORIES_RAPPELCONSO, ""
+        return _rappels_template(), CATEGORIES_RAPPELCONSO, ""
     for col in ["date","rappel_id","enseigne","nb_conso","nb_sms","nb_clics","nb_unsub","categorie"]:
         if col not in df_r.columns:
             df_r[col] = 0 if col in ["nb_conso","nb_sms","nb_clics","nb_unsub"] else ""
@@ -440,7 +629,7 @@ def _df_rappels(start, end, enseigne_sel, categorie_sel, sort_r):
     for col in ["nb_conso","nb_sms","nb_clics","nb_unsub"]:
         df_r[col] = pd.to_numeric(df_r[col], errors="coerce").fillna(0).astype(int)
     if df_r.empty:
-        return pd.DataFrame(), CATEGORIES_RAPPELCONSO, ""
+        return _rappels_template(), CATEGORIES_RAPPELCONSO, ""
     agg = (
         df_r.groupby("rappel_id", as_index=False)
         .agg(
@@ -466,7 +655,10 @@ def _df_rappels(start, end, enseigne_sel, categorie_sel, sort_r):
     else:
         df_rapp = df_rapp.sort_values("last_dt", ascending=False, na_position="last")
     df_rapp["dernier"] = df_rapp["last_dt"].apply(lambda d: d.strftime("%d/%m/%Y") if d else "")
-    return df_rapp[["rappel_id","enseignes","nb_conso","nb_sms","nb_clics","nb_unsub","dernier","nb_enseignes","categorie"]], CATEGORIES_RAPPELCONSO, (categorie_sel or "")
+    result = df_rapp[["rappel_id","enseignes","nb_conso","nb_sms","nb_clics","nb_unsub","dernier","nb_enseignes","categorie"]].fillna("")
+    if result.empty:
+        return _rappels_template(), CATEGORIES_RAPPELCONSO, (categorie_sel or "")
+    return result, CATEGORIES_RAPPELCONSO, (categorie_sel or "")
 
 def _tiles_from_excel():
     import pandas as pd
@@ -652,7 +844,7 @@ def export_pdf():
     pdf_bytes = _html_to_pdf_with_chrome(printable_html)
     if not pdf_bytes:
         msg = """<!doctype html><meta charset='utf-8'>
-        <title>Export PDF</title>
+        <title>AlerteProduit Dashboard</title>
         <link href='https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css' rel='stylesheet'>
         <div class='container py-4'>
           <div class='alert alert-warning'>
@@ -705,7 +897,7 @@ _AP_LOGO_SVG = """<svg width="180" height="28" viewBox="0 0 300 46" xmlns="http:
 _HTML_TEMPLATE_DASH = """<!doctype html><html><head>
   <meta charset='utf-8'>
   <meta name='viewport' content='width=device-width, initial-scale=1'>
-  <title>AlerteProduit — Dashboard</title>
+  <title>AlerteProduit Dashboard</title>
   <link href='https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css' rel='stylesheet'>
   <style>""" + _HTML_BASE_CSS + """
   .nav-tabs{border-bottom:2px solid #e5e7eb}
@@ -720,11 +912,10 @@ _HTML_TEMPLATE_DASH = """<!doctype html><html><head>
 </head><body>
 
   <div class='brandbar'>
-    <span class='brand'>""" + _AP_LOGO_SVG + """</span>
+    <span class='brand brand-text'><span class='ap-red'>Alerte</span><span class='ap-blue' style='margin-left:4px;'>Produit</span><span class='ap-dash' style='margin-left:6px;font-weight:700;'>Dashboard</span></span>
     <div class="ms-auto">
-      <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('kpis_overview') }}">Réinitialiser</a>
-      <button class="btn btn-sm btn-primary" id="btn-export">Exporter en PDF</button>
-    </div>
+      <a class='btn btn-sm btn-primary' id='btn-export' href='{{ url_for("export_pdf") }}' target='_blank' rel='noopener'>Exporter en PDF</a>
+</div>
   </div>
 
   <div class='pillbar mb-3'>
@@ -953,7 +1144,7 @@ _HTML_TEMPLATE_DASH = """<!doctype html><html><head>
 _HTML_TEMPLATE_PRINT = """<!doctype html><html><head>
   <meta charset='utf-8'>
   <meta name='viewport' content='width=device-width, initial-scale=1'>
-  <title>AlerteProduit — Export PDF</title>
+  <title>AlerteProduit Dashboard</title>
   <link href='https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css' rel='stylesheet'>
   <style>""" + _HTML_BASE_CSS + """
   body{ background:#fff; padding:24px; }
@@ -1108,3 +1299,17 @@ if __name__ == "__main__":
         print("   Le dashboard utilisera les fichiers CSV de logs/")
     app.run(host="0.0.0.0", port=8083)
 
+
+# ====== SAFE EXPORT SWITCH ======
+import os as _os
+AP_EXPORT_ENABLED = (_os.environ.get("AP_EXPORT_ENABLED", "0") == "1")
+
+from flask import redirect as _redirect, url_for as _url_for, request as _request
+
+@app.before_request
+def _block_auto_export_when_disabled():
+    # Si quelqu'un tombe sur /kpis/export/pdf et que l’export n’est pas activé,
+    # on renvoie vers la vue /kpis/overview (plus d’export auto, plus de page blanche).
+    if _request.path.startswith("/kpis/export/pdf") and not AP_EXPORT_ENABLED:
+        return _redirect(_url_for("kpis_overview", __msg="export_off"))
+# ====== END SAFE EXPORT SWITCH ======
